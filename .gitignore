@@ -16,3 +16,6 @@ tinystories.txt
 # tokenized-corpus cache (memory-mapped by data.py; rebuilt from the corpus)
 *.tokens.bin
 *.tokens.json
+
+# pretrained Hugging Face models downloaded by hf.py
+hf_models/

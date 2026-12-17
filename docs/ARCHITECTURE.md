@@ -22,6 +22,7 @@ Every design choice optimizes for *understanding* over performance.
 9. [Parameter budget](#9-parameter-budget)
 10. [What's modern vs. GPT-2](#10-whats-modern-vs-gpt-2)
 11. [Glossary](#11-glossary)
+12. [Running pretrained Hugging Face weights](#12-running-pretrained-hugging-face-weights-hfpy)
 
 ---
 
@@ -460,7 +461,7 @@ can call the model. `GET /` returns usage/info; `POST /complete` takes `{"prompt
 overrides of the server defaults. With `"stream": true` it replies as **Server-Sent Events**, one
 `data: {"text": "..."}` line per token (driven by the same `on_token` callback) ending in
 `data: [DONE]`; otherwise it returns the full text as JSON. It reuses `sample.load_model` (so
-`--quantize` and `--chat` work) and is **single-threaded on purpose**: MLX binds its GPU stream to
+`--quantize`, `--chat` and `--hf` work) and is **single-threaded on purpose**: MLX binds its GPU stream to
 the thread that built the model, so generation runs on the main thread, one request at a time.
 
 ---
@@ -526,6 +527,9 @@ story of LLM scaling in miniature.
 | `n_layer` | 6 | number of transformer blocks (depth = reasoning steps) |
 | `dropout` | 0.1 | regularization |
 | `rope_base` | 10000.0 | RoPE frequency base (θ) |
+| `bias` | True | Linear layers have biases; pretrained Llamas don't (`hf.py` sets False) |
+| `norm_eps` | 1e-5 | RMSNorm epsilon; must match a pretrained model's `rms_norm_eps` exactly |
+| `ffn_hidden` | 0 | SwiGLU hidden width; 0 = the `8/3·C` rule (§3.5), else explicit (`intermediate_size`) |
 | `use_qk_norm` | False | RMSNorm Q and K per head before scoring (§3.3) — stability win |
 | `use_softmax1` | False | softmax-off-by-one: let attention rows sum to <1 (§3.3) |
 | `dtype` | "float32" | weight/compute precision; `"bfloat16"` ~halves memory to fit a bigger model (§4) |
@@ -586,6 +590,9 @@ Used only by `sample.py --entropy` (see §5); all in nats.
 | `ckpt_path` | ckpt.npz | trained weights |
 | `meta_path` | ckpt.json | tokenizer + config sidecar |
 | `seed` | 1337 | RNG seed |
+| `hf_repo` | HuggingFaceTB/SmolLM2-135M | default model for `hf.py` / `--hf` (§12) |
+| `hf_cache_dir` | hf_models | where downloaded HF files are kept |
+| `hf_max_context` | 2048 | cap on `block_size` for a pretrained model |
 
 ---
 
@@ -668,3 +675,51 @@ Each change is the prevailing default in current open models (Llama, Mistral, Qw
 - An attention-weight **heatmap** visualizer.
 - A hand-written **autograd** engine (`tensor.py`, micrograd-style) to demystify backprop.
 - A true sparse MoE dispatch; preference tuning (DPO) after the SFT in §6; a larger model.
+- More pretrained architectures in `hf.py` (e.g. Qwen3: it adds per-head Q/K RMSNorm, which
+  `use_qk_norm` already implements, and has `head_dim` independent of `n_embd / n_head`).
+
+---
+
+## 12. Running pretrained Hugging Face weights (`hf.py`)
+
+Everything else in the repo trains its own model. `hf.py` loads one somebody else trained —
+by default **SmolLM2-135M** (trained on ~2T tokens) — into the **unmodified `GPT` class**.
+`python hf.py` downloads it once to `hf_models/` and generates a short story; `sample.py --hf`
+and `serve.py --hf` give the same model every sampling flag, `-i`, `--quantize` and `--chat`.
+
+It works because a trained model is just *an architecture plus a dict of named arrays*. SmolLM2
+is a Llama, and `model.py` is Llama-style already, so loading is three translations:
+
+| piece | HF side | ours |
+|-------|---------|------|
+| config | `config.json` (`hidden_size`, `num_key_value_heads`, `rope_theta`, `rms_norm_eps`, `intermediate_size`, …) | `Config` via `hf.config_from_hf` |
+| weights | `model.safetensors`, read directly with `mx.load` | renamed in memory by `hf.map_weights` (table `HF_TO_MYLLM`) |
+| tokenizer | `tokenizer.json` (byte-level BPE) | `bpe.HFTokenizer` |
+
+There is no conversion step and no intermediate checkpoint. Notes on the mapping:
+
+- **Names only, no transposes.** MLX `nn.Linear` stores weights `(out, in)`, like PyTorch.
+- **K/V fusion.** HF has separate `k_proj`/`v_proj`; our `kv_proj` does one matmul and splits the
+  output in half, so `kv_proj = concat([k_proj, v_proj], axis=0)` is exact.
+- **Tied head.** SmolLM2 ties its LM head to the embedding, like we do; nothing to map.
+- **RoPE layout.** HF Llama checkpoints use the "rotate half" layout our `apply_rope` implements
+  (`rope_interleaved: false`). The interleaved layout would load fine and produce garbage.
+- `model.load_weights(..., strict=True)` checks every parameter got an array of the right shape,
+  and `map_weights` asserts every HF tensor was used — so nothing is silently left random.
+
+**The tokenizer** is our BPE algorithm (§2) unchanged: `HFTokenizer` subclasses `BPETokenizer`,
+fills its `merges`/`vocab` tables from `tokenizer.json`, and reuses the same merge loop. It adds
+what GPT-2-style tokenizers put around BPE: special tokens (`<|endoftext|>`, `<|im_start|>`) matched
+literally; a regex pre-split into word-ish chunks (plus one chunk per digit for SmolLM2); and
+GPT-2's byte↔printable-character table (why vocab entries look like `Ġthe`). The pattern uses
+stdlib `re` instead of `regex`'s `\p{L}`, which can differ only on exotic unicode.
+
+**Chat.** The `-Instruct` variant was fine-tuned on ChatML (`<|im_start|>user …<|im_end|>`);
+`--chat` with `--hf` wraps prompts in `hf.CHAT_TEMPLATE` and stops at `<|im_end|>`, the same
+mechanism as our own SFT template (§6).
+
+**Verification.** The tokenizer gives ids identical to HF's `tokenizers` library (prose, code,
+digits, emoji/CJK, special tokens). In float32 the logits match `mlx-lm`'s independent Llama
+implementation to ~3e-4 (argmax identical everywhere); in bf16 they differ only by rounding,
+partly because our float32 RoPE tables promote attention to float32. Next-token loss on
+TinyStories text is ~2.2 nats (perplexity ~9), versus ln(49152) ≈ 10.8 for a random model.

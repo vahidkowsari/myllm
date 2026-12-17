@@ -35,6 +35,8 @@ python sample.py --prompt "ROMEO:"   # one-shot generation from the base checkpo
 python sample.py -i                  # interactive: load once, loop prompts, stream output
 python sample.py --chat --ckpt ckpt_sft.npz --meta ckpt_sft.json --prompt "Write a story about a cat."
 python serve.py                      # HTTP completion API (stdlib only) at 127.0.0.1:8000
+python hf.py                         # download SmolLM2-135M from HF + demo generation (pretrained)
+python sample.py --hf -i             # any sample.py/serve.py flag on the pretrained HF model
 python vision.py                     # multimodal demo: show synthetic shape images + captions
 python train_mm.py                   # train the image->caption model -> ckpt_mm.npz + ckpt_mm.json
 python sample_mm.py --n 8            # caption fresh random shape images (rendered in the terminal)
@@ -44,7 +46,8 @@ python sample_mm.py --n 8            # caption fresh random shape images (render
 (0=off), `--repetition_penalty` (1.0=off), `--entropy` (entropy-based "entropix" sampling;
 overrides temperature/top_k/top_p), `--quantize` (0=off; 2/3/4/6/8-bit inference) +
 `--q_group_size` (64), `-i`/`--interactive`, `--chat` (instruction mode,
-use with an SFT ckpt), `--ckpt`, `--meta`.
+use with an SFT ckpt, or ChatML with an `-Instruct` HF model), `--ckpt`, `--meta`, `--hf [REPO]`
+(load pretrained HF weights instead of a ckpt).
 
 Toggle behavior from `config.py`: `tokenizer` (`"char"`/`"bpe"`) + `bpe_vocab_size`,
 `use_moe`/`n_experts`/`n_experts_per_tok`, `n_kv_head` (< `n_head` = GQA),
@@ -80,6 +83,7 @@ config. A reveal.js slide deck lives at `docs/presentation.html`.
 | `train_mm.py`| train `vision.CaptionModel` image→caption from scratch with loss-masked captions (same masking idea as `sft.py`). |
 | `sample_mm.py`| caption fresh random images from `ckpt_mm.*`, rendered in the terminal. |
 | `config.py` | single `Config` dataclass with every hyperparameter, commented. |
+| `hf.py`     | load pretrained HF Llama-family weights (default SmolLM2-135M) straight from `model.safetensors` into the *unmodified* `GPT`: `config_from_hf` + `HF_TO_MYLLM` rename table (+ k/v fused into `kv_proj`). Tokenizer is `bpe.HFTokenizer` (reads `tokenizer.json`, reuses `BPETokenizer`'s merge loop). No intermediate checkpoint. |
 
 ## Conventions / things to preserve
 
@@ -107,7 +111,8 @@ config. A reveal.js slide deck lives at `docs/presentation.html`.
 
 ## Generated/ignored files (in `.gitignore`, safe to delete & regenerate)
 
-`.venv/`, `__pycache__/`, `shakespeare.txt` (re-downloads), `ckpt.npz` + `ckpt.json` (retrain).
+`.venv/`, `__pycache__/`, `shakespeare.txt` (re-downloads), `ckpt.npz` + `ckpt.json` (retrain),
+`hf_models/` (HF downloads from `hf.py`).
 
 ## When adding features
 

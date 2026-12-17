@@ -140,17 +140,17 @@ class CausalSelfAttention(nn.Module):
 
         # Separate projections (rather than one fused qkv) because Q and K/V can have different
         # head counts under GQA: Q gets n_head heads, K and V get n_kv_head heads each.
-        self.q_proj = nn.Linear(cfg.n_embd, cfg.n_head * self.head_dim)
-        self.kv_proj = nn.Linear(cfg.n_embd, 2 * cfg.n_kv_head * self.head_dim)
-        self.proj = nn.Linear(cfg.n_embd, cfg.n_embd)   # output projection, after merging heads
+        self.q_proj = nn.Linear(cfg.n_embd, cfg.n_head * self.head_dim, bias=cfg.bias)
+        self.kv_proj = nn.Linear(cfg.n_embd, 2 * cfg.n_kv_head * self.head_dim, bias=cfg.bias)
+        self.proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=cfg.bias)  # out-projection, merged heads
 
         # QK-Norm (optional): an RMSNorm applied to each head's Query and Key vectors before
         # scoring. It re-scales every head to unit RMS, so Q·Kᵀ can't run away to giant logits —
         # a cheap training-stability trick. The two norms have their OWN learnable gains, hence
         # two modules; they operate over the last axis (head_dim). None when the flag is off.
         self.use_qk_norm = cfg.use_qk_norm
-        self.q_norm = nn.RMSNorm(self.head_dim) if cfg.use_qk_norm else None
-        self.k_norm = nn.RMSNorm(self.head_dim) if cfg.use_qk_norm else None
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=cfg.norm_eps) if cfg.use_qk_norm else None
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=cfg.norm_eps) if cfg.use_qk_norm else None
 
         self.attn_dropout = nn.Dropout(cfg.dropout)
         self.resid_dropout = nn.Dropout(cfg.dropout)
@@ -239,9 +239,11 @@ class MLP(nn.Module):
         # quantization (sample.py --quantize) requires each matrix's last dim to be divisible by
         # the quantization group size (64). At the default n_embd=192 this is a no-op (512 already).
         hidden = ((hidden + 63) // 64) * 64
-        self.gate = nn.Linear(cfg.n_embd, hidden)   # the branch that gets the nonlinearity
-        self.up = nn.Linear(cfg.n_embd, hidden)     # the branch that gates it
-        self.down = nn.Linear(hidden, cfg.n_embd)   # back down to model width
+        if cfg.ffn_hidden:                      # an explicit width (e.g. from a HF config) wins
+            hidden = cfg.ffn_hidden
+        self.gate = nn.Linear(cfg.n_embd, hidden, bias=cfg.bias)   # gets the nonlinearity
+        self.up = nn.Linear(cfg.n_embd, hidden, bias=cfg.bias)     # the branch that gates it
+        self.down = nn.Linear(hidden, cfg.n_embd, bias=cfg.bias)   # back down to model width
         self.dropout = nn.Dropout(cfg.dropout)
 
     def __call__(self, x):
@@ -329,9 +331,9 @@ class Block(nn.Module):
         super().__init__()
         # RMSNorm: divide each token vector by its root-mean-square, then scale by a learned
         # per-channel gain. Like LayerNorm but with no mean-centering and no bias — cheaper.
-        self.ln1 = nn.RMSNorm(cfg.n_embd)
+        self.ln1 = nn.RMSNorm(cfg.n_embd, eps=cfg.norm_eps)
         self.attn = CausalSelfAttention(cfg)
-        self.ln2 = nn.RMSNorm(cfg.n_embd)
+        self.ln2 = nn.RMSNorm(cfg.n_embd, eps=cfg.norm_eps)
         self.ffn = MoE(cfg) if cfg.use_moe else MLP(cfg)
 
     def __call__(self, x, cache=None):
@@ -361,7 +363,7 @@ class GPT(nn.Module):
         self.drop = nn.Dropout(cfg.dropout)
 
         self.blocks = [Block(cfg) for _ in range(cfg.n_layer)]
-        self.ln_f = nn.RMSNorm(cfg.n_embd)
+        self.ln_f = nn.RMSNorm(cfg.n_embd, eps=cfg.norm_eps)
 
         # Weight tying: the output projection (the "LM head") REUSES the token embedding matrix
         # via `token_emb.as_linear(x)` in forward — there is deliberately no separate lm_head.

@@ -13,6 +13,11 @@ saved vocab, encodes your prompt to ids, and lets the model extend it one charac
 
 Reminder: this is a *character-level* model trained only on Shakespeare. It is a text
 *continuer*, not a chatbot — give it the start of something and it keeps writing in that style.
+
+Pretrained model instead (see hf.py): `--hf` loads SmolLM2-135M from Hugging Face into the same
+model.py, so every flag below works on a model trained on trillions of tokens:
+    python sample.py --hf --prompt "The theory of relativity"
+    python sample.py --hf HuggingFaceTB/SmolLM2-135M-Instruct --chat -i
 """
 import argparse
 import json
@@ -21,7 +26,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
-from config import Config
+from config import Config, config
 from data import load_tokenizer
 from model import GPT
 from sft import PROMPT_TEMPLATE, EOT      # instruction template + stop marker, for --chat mode
@@ -58,15 +63,38 @@ def load_model(ckpt_path: str, meta_path: str, quantize: int = 0, q_group_size: 
     cfg = Config(**meta["config"])
     model = GPT(cfg, vocab_size=tokenizer.vocab_size)
     model.load_weights(ckpt_path)
-    if quantize:
-        before = _nbytes(model)
-        quantize_model(model, bits=quantize, group_size=q_group_size)
-        mx.eval(model.parameters())
-        after = _nbytes(model)
-        print(f"quantized to {quantize}-bit (group {q_group_size}): "
-              f"{before/1e6:.1f}MB -> {after/1e6:.1f}MB ({before/after:.1f}x smaller)")
+    maybe_quantize(model, quantize, q_group_size)
     model.eval()
     return model, tokenizer.encode, tokenizer.decode
+
+
+def maybe_quantize(model, bits: int, group_size: int):
+    """Quantize in place if `bits` is set (0 = leave as is), printing the size before/after."""
+    if not bits:
+        return
+    before = _nbytes(model)
+    quantize_model(model, bits=bits, group_size=group_size)
+    mx.eval(model.parameters())
+    after = _nbytes(model)
+    print(f"quantized to {bits}-bit (group {group_size}): "
+          f"{before/1e6:.1f}MB -> {after/1e6:.1f}MB ({before/after:.1f}x smaller)")
+
+
+def load_from_args(args):
+    """
+    Load whichever model the command line asked for, plus the chat format that goes with it:
+      --hf [REPO]    a pretrained Hugging Face model (hf.py), which uses the ChatML format;
+      otherwise      our own checkpoint (--ckpt/--meta), which uses sft.py's template.
+    Returns (model, encode, decode, chat_template, stop_marker).
+    """
+    if args.hf:
+        from hf import load_hf, CHAT_TEMPLATE, CHAT_STOP
+        model, tok = load_hf(args.hf)
+        maybe_quantize(model, args.quantize, args.q_group_size)
+        return model, tok.encode, tok.decode, CHAT_TEMPLATE, CHAT_STOP
+    model, encode, decode = load_model(args.ckpt, args.meta,
+                                       quantize=args.quantize, q_group_size=args.q_group_size)
+    return model, encode, decode, PROMPT_TEMPLATE, EOT
 
 
 class StopStreamer:
@@ -105,10 +133,10 @@ def generate_reply(model, encode, decode, user_prompt, args, gen_kwargs, on_char
     in the instruction template and stop at the EOT marker; otherwise it's a plain continuation.
     GPT.generate reuses its KV cache internally, so this is one forward step per character.
     """
-    text = PROMPT_TEMPLATE.format(instruction=user_prompt) if args.chat else user_prompt
+    text = args.template.format(instruction=user_prompt) if args.chat else user_prompt
     idx = mx.array(encode(text) or encode("\n"))[None]
     if args.chat:
-        streamer = StopStreamer(EOT, on_char)
+        streamer = StopStreamer(args.stop, on_char)
         model.generate(idx, args.tokens, on_token=lambda t: streamer.feed(decode([t])), **gen_kwargs)
         streamer.close()
     else:
@@ -170,10 +198,12 @@ def main():
                         "weight widths")
     p.add_argument("--ckpt", type=str, default="ckpt.npz")
     p.add_argument("--meta", type=str, default="ckpt.json")
+    p.add_argument("--hf", nargs="?", const=config.hf_repo, default=None, metavar="REPO",
+                   help="load a pretrained Hugging Face model instead of --ckpt (default repo: "
+                        f"{config.hf_repo}); see hf.py")
     args = p.parse_args()
 
-    model, encode, decode = load_model(args.ckpt, args.meta,
-                                       quantize=args.quantize, q_group_size=args.q_group_size)
+    model, encode, decode, args.template, args.stop = load_from_args(args)
     # Collect the sampling controls once; 0/off values become None so generate() skips them.
     gen_kwargs = dict(
         temperature=args.temperature,

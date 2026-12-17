@@ -34,6 +34,18 @@ class Config:
     # no learned position table anymore). This base sets how fast the rotation frequencies
     # fall off across the head dimension; 10000 is the value used by GPT-NeoX/Llama/etc.
     rope_base: float = 10000.0
+    # bias: whether the Linear layers (attention + feed-forward) have a learned bias vector added
+    # after the matrix multiply. Our own models keep the classic default (True); most modern LLMs
+    # (Llama, SmolLM, Qwen3, ...) drop biases entirely, so hf.py sets this False to match them.
+    bias: bool = True
+    # norm_eps: the tiny epsilon inside RMSNorm, x / sqrt(mean(x^2) + eps), that avoids dividing
+    # by zero. 1e-5 is MLX's default; pretrained models specify their own (Qwen uses 1e-6), and
+    # to reproduce their numbers exactly we have to use the same value.
+    norm_eps: float = 1e-5
+    # ffn_hidden: the feed-forward (SwiGLU) hidden width. 0 = derive it from n_embd with the
+    # ~8/3*C rule (see model.MLP). A pretrained model's config states it outright
+    # ("intermediate_size"), so hf.py sets it explicitly.
+    ffn_hidden: int = 0
 
     # --- attention tweaks (recent-paper experiments) -------------------------
     # use_qk_norm: RMSNorm each attention head's Query and Key vectors before computing Q·Kᵀ
@@ -157,6 +169,13 @@ class Config:
     ckpt_path: str = "ckpt.npz"         # trained weights
     meta_path: str = "ckpt.json"        # vocab + config, so sample.py can rebuild both
     seed: int = 1337
+
+    # --- pretrained weights from Hugging Face (see hf.py) -------------------
+    # Instead of training, download someone else's trained model and run it through OUR model.py.
+    # Any small Llama-architecture checkpoint should work; SmolLM2-135M is the default.
+    hf_repo: str = "HuggingFaceTB/SmolLM2-135M"
+    hf_cache_dir: str = "hf_models"         # downloaded config/tokenizer/safetensors live here
+    hf_max_context: int = 2048              # cap the context (block_size); the model allows 8192
 
 
 def medium() -> Config:
