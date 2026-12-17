@@ -6,8 +6,9 @@ to the real thing that it can run published models: **SmolLM2** (Hugging Face's 
 model's own weights, its own tokenizer, and its own chat format. Nothing is converted beforehand
 and no other ML library is used: `model.py` does all the math.
 
-This page has the **usage** first, then **what changed** compared to the baseline myllm, in two
-steps: SmolLM2 (the first pretrained model) and Qwen3 (chat). The deeper reference is §12 of
+This page has the **usage** first, a note on what "thinking mode" really is, then **what
+changed** compared to the baseline myllm, in two steps: SmolLM2 (the first pretrained model) and
+Qwen3 (chat). The deeper reference is §12 of
 [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ---
@@ -36,7 +37,7 @@ Commands while chatting:
 
 | command | what it does |
 |---------|--------------|
-| `/think`, `/no_think` | thinking (reasoning) mode on/off, for models that have it (Qwen3-0.6B/4B/8B) |
+| `/think`, `/no_think` | thinking (reasoning) mode on/off, for models that have it (Qwen3-0.6B/4B/8B); see §3 |
 | `/system <text>` | start over with a new system prompt |
 | `/reset` | forget the conversation |
 | `/prompt` | show the full prompt text of the last turn: the model's **input**, before it replied |
@@ -104,7 +105,61 @@ model's own files, so the model sees exactly the token ids and the markup it was
 
 ---
 
-## 3. What changed compared to the baseline myllm
+## 3. Thinking on/off is just text
+
+It's tempting to picture "thinking mode" as a different way of running the model. It isn't. With
+thinking on or off, the weights, the forward pass and every calculation in `model.py` are exactly
+the same. The **only** difference is a few tokens of text in the prompt. Here is the end of
+Qwen3's chat template:
+
+```jinja
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is defined and enable_thinking is false %}
+        {{- '<think>\n\n</think>\n\n' }}
+    {%- endif %}
+{%- endif %}
+```
+
+So the two modes differ only in where the prompt ends:
+
+| mode | the prompt ends with | what the model then generates |
+|------|----------------------|-------------------------------|
+| thinking on | `<\|im_start\|>assistant\n` | `<think>` reasoning… `</think>` answer |
+| thinking off | `<\|im_start\|>assistant\n<think>\n\n</think>\n\n` | the answer |
+
+With thinking off, the template writes an **empty, already closed** reasoning block on the model's
+behalf. Seen from inside the model, its reasoning step has already happened and was empty, and the
+most likely continuation after `</think>` is the answer. The template puts words in the model's
+mouth.
+
+Why this works: during post-training, Qwen3 was trained on conversations in **both** shapes (with
+reasoning written out, and with an empty block). So the ability to reason step by step lives in
+the weights, and the text in the context selects which learned behaviour comes next. It's the same
+principle as a system prompt, or as `--chat` itself: context steers behaviour, and the computation
+stays the same.
+
+Three ways to turn thinking off, all of them text:
+- **`/no_think` in `chat.py`**: `enable_thinking=False` for the template, which pre-fills the empty
+  block as above.
+- **Typing `/no_think` inside your message** (Qwen3's "soft switch"): nothing is pre-filled. The
+  model learned in training that this marker means "skip the reasoning", and writes the empty block
+  *itself*.
+- **The history**: the template also removes `<think>…</think>` from earlier replies, so in later
+  turns the model only sees its previous answers. Old reasoning never takes up context.
+
+What *does* differ is the cost, simply because of the number of tokens. Reasoning can easily be
+hundreds or thousands of tokens before the answer. Each one is a normal forward step, so thinking
+is slower and fills the context window faster. The per-token math is identical.
+
+The only setting that isn't text: Qwen recommends slightly different sampling for the two modes
+(thinking: temperature 0.6, top-p 0.95; non-thinking: 0.7, 0.8). `chat.py` uses whatever the
+model's `generation_config.json` says for both, so for long non-thinking chats on Qwen3-0.6B you can
+pass `--temperature 0.7 --top_p 0.8`.
+
+---
+
+## 4. What changed compared to the baseline myllm
 
 ### Step 1: SmolLM2, the first pretrained model (branch `hf-smollm2`)
 
@@ -178,10 +233,9 @@ strings). A model without a template is a base model, and `--chat` says so.
 3. append the reply to the list.
 
 Details that matter:
-- **Thinking mode.** With thinking on, the *model* writes `<think>…</think>` before the answer
-  (shown dimmed). With `/no_think`, the *template* writes an empty, already closed block itself,
-  so the model goes straight to the answer. There's no switch inside the model; the template puts
-  words in its mouth.
+- **Thinking mode** (see §3). With thinking on, the *model* writes `<think>…</think>` before
+  the answer (shown dimmed). With `/no_think`, the *template* writes an empty, already closed block
+  itself, so the model goes straight to the answer.
 - **History rewriting.** The template strips old reasoning from earlier replies, so the model only
   re-reads its previous *answers*. A reply cut off mid-reasoning (token limit, Ctrl-C) is closed
   before it's stored; otherwise the half-finished reasoning would pose as an answer and derail
@@ -203,7 +257,7 @@ Details that matter:
 
 ---
 
-## 4. How we know it's right
+## 5. How we know it's right
 
 Every check compares against an independent implementation, not against itself:
 
@@ -222,7 +276,7 @@ would score ln(49152) ≈ 10.8.
 
 ---
 
-## 5. Things worth knowing (learned along the way)
+## 6. Things worth knowing (learned along the way)
 
 - **Small base models loop.** Attention is good at copying from its own context ("induction
   heads"), and a 135M model has little else to say. Greedy decoding locks into an exact loop;
@@ -242,7 +296,7 @@ would score ln(49152) ≈ 10.8.
 
 ---
 
-## 6. Limitations and next steps
+## 7. Limitations and next steps
 
 - **Prompt caching**: each chat turn re-reads the whole conversation. Keeping the KV cache of the
   shared prefix between turns would make long chats respond instantly. (The template rewrites old
