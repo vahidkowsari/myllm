@@ -18,6 +18,8 @@ Pretrained model instead (see hf.py): `--hf` loads SmolLM2-135M from Hugging Fac
 model.py, so every flag below works on a model trained on trillions of tokens:
     python sample.py --hf --prompt "The theory of relativity"
     python sample.py --hf HuggingFaceTB/SmolLM2-135M-Instruct --chat -i
+    python sample.py --hf Qwen/Qwen3-0.6B --chat --prompt "Why is the sky blue?"
+(For a real multi-turn conversation, use chat.py.)
 """
 import argparse
 import json
@@ -83,18 +85,29 @@ def maybe_quantize(model, bits: int, group_size: int):
 def load_from_args(args):
     """
     Load whichever model the command line asked for, plus the chat format that goes with it:
-      --hf [REPO]    a pretrained Hugging Face model (hf.py), which uses the ChatML format;
+      --hf [REPO]    a pretrained Hugging Face model (hf.py), using the repo's own chat template;
       otherwise      our own checkpoint (--ckpt/--meta), which uses sft.py's template.
-    Returns (model, encode, decode, chat_template, stop_marker).
+    Returns (model, encode, decode, wrap, stops): wrap(instruction) -> the full prompt text in
+    chat mode, and stops = the marker strings that end a reply.
     """
     if args.hf:
-        from hf import load_hf, CHAT_TEMPLATE, CHAT_STOP
-        model, tok = load_hf(args.hf)
+        from hf import load_hf
+        model, tok, chat = load_hf(args.hf)
         maybe_quantize(model, args.quantize, args.q_group_size)
-        return model, tok.encode, tok.decode, CHAT_TEMPLATE, CHAT_STOP
+        stops = [tok.decode([i]) for i in sorted(chat.stop_ids)]
+        if chat.template:
+            def wrap(instruction):
+                return chat.render([{"role": "user", "content": instruction}])
+        else:
+            if getattr(args, "chat", False):
+                print("note: this model has no chat template, so it is not instruction-tuned; "
+                      "--chat falls back to plain continuation")
+            def wrap(instruction):
+                return instruction
+        return model, tok.encode, tok.decode, wrap, stops
     model, encode, decode = load_model(args.ckpt, args.meta,
                                        quantize=args.quantize, q_group_size=args.q_group_size)
-    return model, encode, decode, PROMPT_TEMPLATE, EOT
+    return model, encode, decode, (lambda s: PROMPT_TEMPLATE.format(instruction=s)), [EOT]
 
 
 class StreamDecoder:
@@ -126,23 +139,25 @@ class StreamDecoder:
 
 class StopStreamer:
     """
-    Streams generated characters to `emit`, but stops at a `stop` string and never prints it.
+    Streams generated characters to `emit`, but stops at a stop string and never prints it.
     To avoid leaking a partial marker, it holds back the last len(stop)-1 characters until they
-    are proven not to be the start of the marker. Used in --chat mode to cut the model off at
-    "<|endoftext|>". `feed` returns True once the marker is seen (GPT.generate then stops).
+    are proven not to be the start of a marker. Used in --chat mode to cut the model off at
+    "<|endoftext|>" (or, for Qwen3, at either "<|im_end|>" or "<|endoftext|>"). `feed` returns
+    True once a marker is seen (GPT.generate then stops).
     """
 
-    def __init__(self, stop, emit):
-        self.stop, self.emit, self.buf = stop, emit, ""
+    def __init__(self, stops, emit):
+        self.stops = [stops] if isinstance(stops, str) else list(stops)
+        self.emit, self.buf = emit, ""
 
     def feed(self, ch):
         self.buf += ch
-        hit = self.buf.find(self.stop)
-        if hit != -1:
-            self.emit(self.buf[:hit])                      # emit text before the marker, then stop
+        hits = [i for i in (self.buf.find(s) for s in self.stops) if i != -1]
+        if hits:
+            self.emit(self.buf[:min(hits)])                # text before the marker, then stop
             self.buf = ""
             return True
-        keep = len(self.stop) - 1                          # might be the start of the marker
+        keep = max(len(s) for s in self.stops) - 1         # might be the start of a marker
         if len(self.buf) > keep:
             self.emit(self.buf[:-keep])
             self.buf = self.buf[-keep:]
@@ -160,11 +175,11 @@ def generate_reply(model, encode, decode, user_prompt, args, gen_kwargs, on_char
     in the instruction template and stop at the EOT marker; otherwise it's a plain continuation.
     GPT.generate reuses its KV cache internally, so this is one forward step per character.
     """
-    text = args.template.format(instruction=user_prompt) if args.chat else user_prompt
+    text = args.wrap(user_prompt) if args.chat else user_prompt
     idx = mx.array(encode(text) or encode("\n"))[None]
     text_of = StreamDecoder(decode).push                   # token id -> complete characters
     if args.chat:
-        streamer = StopStreamer(args.stop, on_char)
+        streamer = StopStreamer(args.stops, on_char)
         model.generate(idx, args.tokens, on_token=lambda t: streamer.feed(text_of(t)), **gen_kwargs)
         streamer.close()
     else:
@@ -232,7 +247,7 @@ def main():
                         f"{config.hf_repo}); see hf.py")
     args = p.parse_args()
 
-    model, encode, decode, args.template, args.stop = load_from_args(args)
+    model, encode, decode, args.wrap, args.stops = load_from_args(args)
     # Collect the sampling controls once; 0/off values become None so generate() skips them.
     gen_kwargs = dict(
         temperature=args.temperature,

@@ -401,6 +401,15 @@ token (O(T) per token). Implementation:
 > **Limitation:** because re-priming keeps positions in range, generating *past* `block_size`
 > falls back to O(T²) per step. Fine for a tiny model; documented in `generate`'s docstring.
 
+- **Chunked prefill.** Reading the prompt (the *prefill*) goes through the same cache path, but
+  `cfg.prefill_chunk` (512) tokens at a time (`GPT._prefill`). Our longhand attention builds a
+  score matrix per head, so a whole T-token prompt at once needs memory ∝ T²; chunks need
+  ∝ chunk·T, with identical results. For Qwen3-0.6B and a 4,000-token prompt that is the
+  difference between a ~52 GB and a ~2.5 GB memory peak.
+- **Cache dtype.** `apply_rope` multiplies in Q/K's own dtype. A float32 RoPE table times bf16 Q/K
+  would silently promote them, and with them the attention scores and the whole KV cache, to
+  float32: twice the memory, and decoding ~2× slower since each step re-reads the cache.
+
 ### Sampling controls
 
 Applied per step, in this order:
@@ -524,12 +533,15 @@ story of LLM scaling in miniature.
 | `n_embd` | 192 | model width `C` (size of each token vector); must be divisible by `n_head` |
 | `n_head` | 6 | number of attention heads |
 | `n_kv_head` | 6 | number of K/V heads; `< n_head` (and dividing it) enables GQA |
+| `head_dim` | 0 | size of each head; 0 = `n_embd // n_head`, else explicit (Qwen3: 128 on a 1024 width) |
 | `n_layer` | 6 | number of transformer blocks (depth = reasoning steps) |
 | `dropout` | 0.1 | regularization |
 | `rope_base` | 10000.0 | RoPE frequency base (θ) |
 | `bias` | True | Linear layers have biases; pretrained Llamas don't (`hf.py` sets False) |
 | `norm_eps` | 1e-5 | RMSNorm epsilon; must match a pretrained model's `rms_norm_eps` exactly |
 | `ffn_hidden` | 0 | SwiGLU hidden width; 0 = the `8/3·C` rule (§3.5), else explicit (`intermediate_size`) |
+| `tie_embeddings` | True | LM head reuses `token_emb`; False adds a separate `lm_head` (Qwen3-8B+) |
+| `prefill_chunk` | 512 | prompt tokens read per step at generation time (§5); memory only, same results |
 | `use_qk_norm` | False | RMSNorm Q and K per head before scoring (§3.3) — stability win |
 | `use_softmax1` | False | softmax-off-by-one: let attention rows sum to <1 (§3.3) |
 | `dtype` | "float32" | weight/compute precision; `"bfloat16"` ~halves memory to fit a bigger model (§4) |
@@ -592,7 +604,8 @@ Used only by `sample.py --entropy` (see §5); all in nats.
 | `seed` | 1337 | RNG seed |
 | `hf_repo` | HuggingFaceTB/SmolLM2-135M | default model for `hf.py` / `--hf` (§12) |
 | `hf_cache_dir` | hf_models | where downloaded HF files are kept |
-| `hf_max_context` | 2048 | cap on `block_size` for a pretrained model |
+| `hf_max_context` | 8192 | cap on `block_size` for a pretrained model (KV cache grows with it) |
+| `hf_chat_repo` | Qwen/Qwen3-0.6B | default model for `chat.py` |
 
 ---
 
@@ -675,17 +688,19 @@ Each change is the prevailing default in current open models (Llama, Mistral, Qw
 - An attention-weight **heatmap** visualizer.
 - A hand-written **autograd** engine (`tensor.py`, micrograd-style) to demystify backprop.
 - A true sparse MoE dispatch; preference tuning (DPO) after the SFT in §6; a larger model.
-- More pretrained architectures in `hf.py` (e.g. Qwen3: it adds per-head Q/K RMSNorm, which
-  `use_qk_norm` already implements, and has `head_dim` independent of `n_embd / n_head`).
+- More pretrained architectures in `hf.py`, e.g. Qwen3.5/3.6, whose layers are mostly *linear
+  attention* (Gated DeltaNet: a recurrent state instead of a KV cache).
+- Prompt caching in `chat.py`: keep the KV cache of the shared conversation prefix between turns.
 
 ---
 
-## 12. Running pretrained Hugging Face weights (`hf.py`)
+## 12. Running pretrained Hugging Face weights (`hf.py`, `chat.py`)
 
 Everything else in the repo trains its own model. `hf.py` loads one somebody else trained —
-by default **SmolLM2-135M** (trained on ~2T tokens) — into the **unmodified `GPT` class**.
-`python hf.py` downloads it once to `hf_models/` and generates a short story; `sample.py --hf`
-and `serve.py --hf` give the same model every sampling flag, `-i`, `--quantize` and `--chat`.
+**SmolLM2** (Llama architecture) or **Qwen3** — into the **unmodified `GPT` class**.
+`python hf.py` downloads SmolLM2-135M once to `hf_models/` and generates a short story;
+`sample.py --hf [REPO]` and `serve.py --hf [REPO]` give any supported model every sampling flag,
+`-i`, `--quantize` and `--chat`; `chat.py` is a multi-turn chat (Qwen3-0.6B by default).
 
 It works because a trained model is just *an architecture plus a dict of named arrays*. SmolLM2
 is a Llama, and `model.py` is Llama-style already, so loading is three translations:
@@ -698,6 +713,8 @@ is a Llama, and `model.py` is Llama-style already, so loading is three translati
 
 There is no conversion step and no intermediate checkpoint. Notes on the mapping:
 
+- **Sharded weights.** Models from ~1.7B up split their weights over several `.safetensors`
+  files; `model.safetensors.index.json` maps each tensor to its shard. `download` fetches them all.
 - **Names only, no transposes.** MLX `nn.Linear` stores weights `(out, in)`, like PyTorch.
 - **K/V fusion.** HF has separate `k_proj`/`v_proj`; our `kv_proj` does one matmul and splits the
   output in half, so `kv_proj = concat([k_proj, v_proj], axis=0)` is exact.
@@ -707,19 +724,42 @@ There is no conversion step and no intermediate checkpoint. Notes on the mapping
 - `model.load_weights(..., strict=True)` checks every parameter got an array of the right shape,
   and `map_weights` asserts every HF tensor was used — so nothing is silently left random.
 
+**Qwen3** is a Llama with two twists that `model.py` already had knobs for: **QK-Norm**
+(`use_qk_norm`: RMSNorm on each head's Q and K before scoring; the HF `q_norm`/`k_norm` weights map
+onto ours) and a **head size independent of the width** (`head_dim` = 128 on a 1024-wide model,
+so attention runs in a 2048-wide space that `q_proj` projects into and `proj` maps back from). Its
+embedding has 151,936 rows for 151,669 tokens (padded), so the vocab size comes from `config.json`.
+Qwen3-8B and up have an **untied** output head (`tie_embeddings=False` → a separate `lm_head`).
+
 **The tokenizer** is our BPE algorithm (§2) unchanged: `HFTokenizer` subclasses `BPETokenizer`,
-fills its `merges`/`vocab` tables from `tokenizer.json`, and reuses the same merge loop. It adds
-what GPT-2-style tokenizers put around BPE: special tokens (`<|endoftext|>`, `<|im_start|>`) matched
-literally; a regex pre-split into word-ish chunks (plus one chunk per digit for SmolLM2); and
-GPT-2's byte↔printable-character table (why vocab entries look like `Ġthe`). The pattern uses
-stdlib `re` instead of `regex`'s `\p{L}`, which can differ only on exotic unicode.
+fills its `merges`/`vocab` tables from `tokenizer.json`, and reuses the same merge loop.
+`tokenizer.json` is a dump of the `tokenizers` library's pipeline — normalizer → pre_tokenizer →
+model → decoder — and `HFTokenizer.read_pipeline` accepts exactly the stages it implements, failing
+loudly on others (Llama-2's `Metaspace`/byte-fallback, WordPiece, ...). Around BPE it adds:
+special tokens (`<|im_start|>`, `<think>`) matched literally; the **NFC** normalizer (Qwen3); a
+regex pre-split, where every stage is "isolate the matches of pattern P" — GPT-2's pattern
+(SmolLM2's ByteLevel), one chunk per digit (Digits), or a pattern stored in the file (Qwen3's
+`Split`), compiled with the `regex` package for its `\p{L}`/`\p{N}` classes; and GPT-2's
+byte↔printable-character table (why vocab entries look like `Ġthe`).
 
-**Chat.** The `-Instruct` variant was fine-tuned on ChatML (`<|im_start|>user …<|im_end|>`);
-`--chat` with `--hf` wraps prompts in `hf.CHAT_TEMPLATE` and stops at `<|im_end|>`, the same
-mechanism as our own SFT template (§6).
+**Chat** (`hf.ChatFormat`) reads two more files. `tokenizer_config.json` holds the conversation
+markup as a **Jinja** program (`chat_template`), rendered like `transformers` does (sandboxed,
+`trim_blocks`/`lstrip_blocks`, `raise_exception`); `generation_config.json` holds the **stop token
+ids** — a list for Qwen3 (`<|im_end|>`, `<|endoftext|>`) — and the authors' recommended sampling,
+used as defaults. A base model has no `chat_template`; that is how `--chat` knows to refuse. The
+mechanism is the same as our own SFT template (§6), just learned at a much larger scale.
 
-**Verification.** The tokenizer gives ids identical to HF's `tokenizers` library (prose, code,
-digits, emoji/CJK, special tokens). In float32 the logits match `mlx-lm`'s independent Llama
-implementation to ~3e-4 (argmax identical everywhere); in bf16 they differ only by rounding,
-partly because our float32 RoPE tables promote attention to float32. Next-token loss on
-TinyStories text is ~2.2 nats (perplexity ~9), versus ln(49152) ≈ 10.8 for a random model.
+`chat.py` builds a conversation on top: each turn it re-renders the **whole** message list
+through the template, tokenizes it, and generates until a stop id. The model has no memory —
+the history is re-read every turn. Qwen3's *thinking* mode writes `<think>…</think>` before the
+answer (shown dimmed); the template strips old reasoning from the history, and `/no_think` makes
+it pre-fill an empty block. A reply cut off mid-reasoning is closed before it is stored, or the
+half-finished reasoning would pose as an answer in later turns.
+
+**Verification.** For both SmolLM2 and Qwen3: the tokenizer gives ids identical to HF's
+`tokenizers` library (prose, code, digits, CJK, emoji, NFC-decomposed input, special tokens); in
+float32 the logits match `mlx-lm`'s independent implementation to ~2e-4 with the same argmax at
+every position (bf16 differs only by rounding); the cached and chunked paths match a single full
+pass. The chat prompts rendered by `ChatFormat` are byte-identical to `transformers`'
+`apply_chat_template` (multi-turn, system prompt, thinking on/off). SmolLM2-135M's next-token loss
+on TinyStories text is ~2.2 nats (perplexity ~9), versus ln(49152) ≈ 10.8 for a random model.

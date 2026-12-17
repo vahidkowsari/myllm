@@ -38,10 +38,10 @@ class Generator:
     """Holds the loaded model and turns a prompt + options into a stream of decoded text chunks."""
 
     def __init__(self, model, encode, decode, chat: bool, defaults: dict,
-                 template: str, stop: str):
+                 wrap, stops: list[str]):
         self.model, self.encode, self.decode = model, encode, decode
         self.chat = chat
-        self.template, self.stop = template, stop      # chat format: wrap prompt, stop marker
+        self.wrap, self.stops = wrap, stops            # chat format: wrap prompt, stop markers
         self.defaults = defaults
 
     def generate(self, prompt: str, opts: dict, emit):
@@ -60,7 +60,7 @@ class Generator:
             entropy_sampling=bool(o["entropy"]),
         )
         chat = o.get("chat", self.chat)
-        text = self.template.format(instruction=prompt) if chat else prompt
+        text = self.wrap(prompt) if chat else prompt
         idx = mx.array(self.encode(text) or self.encode("\n"))[None]
 
         text_of = StreamDecoder(self.decode).push         # token id -> complete characters
@@ -69,7 +69,7 @@ class Generator:
         if chat:
             # Stop cleanly at the end-of-turn marker and never emit it (StopStreamer holds back the
             # trailing characters until they're proven not to be the start of the marker).
-            streamer = StopStreamer(self.stop, emit)
+            streamer = StopStreamer(self.stops, emit)
             self.model.generate(idx, o["max_tokens"],
                                 on_token=lambda t: streamer.feed(text_of(t)), **gen_kwargs)
             streamer.close()
@@ -183,11 +183,11 @@ def main():
     p.add_argument("--repetition_penalty", type=float, default=1.0)
     args = p.parse_args()
 
-    model, encode, decode, template, stop = load_from_args(args)
+    model, encode, decode, wrap, stops = load_from_args(args)
     defaults = dict(max_tokens=args.tokens, temperature=args.temperature, top_k=args.top_k,
                     top_p=args.top_p, repetition_penalty=args.repetition_penalty, entropy=False)
     gen = Generator(model, encode, decode, chat=args.chat, defaults=defaults,
-                    template=template, stop=stop)
+                    wrap=wrap, stops=stops)
 
     server = HTTPServer((args.host, args.port), make_handler(gen))
     mode = "chat" if args.chat else "continuation"

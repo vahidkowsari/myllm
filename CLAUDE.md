@@ -37,6 +37,7 @@ python sample.py --chat --ckpt ckpt_sft.npz --meta ckpt_sft.json --prompt "Write
 python serve.py                      # HTTP completion API (stdlib only) at 127.0.0.1:8000
 python hf.py                         # download SmolLM2-135M from HF + demo generation (pretrained)
 python sample.py --hf -i             # any sample.py/serve.py flag on the pretrained HF model
+python chat.py                       # multi-turn chat with Qwen3-0.6B (--repo for others; /think)
 python vision.py                     # multimodal demo: show synthetic shape images + captions
 python train_mm.py                   # train the image->caption model -> ckpt_mm.npz + ckpt_mm.json
 python sample_mm.py --n 8            # caption fresh random shape images (rendered in the terminal)
@@ -83,7 +84,8 @@ config. A reveal.js slide deck lives at `docs/presentation.html`.
 | `train_mm.py`| train `vision.CaptionModel` image→caption from scratch with loss-masked captions (same masking idea as `sft.py`). |
 | `sample_mm.py`| caption fresh random images from `ckpt_mm.*`, rendered in the terminal. |
 | `config.py` | single `Config` dataclass with every hyperparameter, commented. |
-| `hf.py`     | load pretrained HF Llama-family weights (default SmolLM2-135M) straight from `model.safetensors` into the *unmodified* `GPT`: `config_from_hf` + `HF_TO_MYLLM` rename table (+ k/v fused into `kv_proj`). Tokenizer is `bpe.HFTokenizer` (reads `tokenizer.json`, reuses `BPETokenizer`'s merge loop). No intermediate checkpoint. |
+| `hf.py`     | load pretrained HF weights (`llama`: SmolLM2; `qwen3`) straight from `*.safetensors` (sharded too) into the *unmodified* `GPT`: `config_from_hf` + `HF_TO_MYLLM` rename table (+ k/v fused into `kv_proj`). Tokenizer is `bpe.HFTokenizer` (reads `tokenizer.json`'s pipeline, reuses `BPETokenizer`'s merge loop). `ChatFormat` = Jinja `chat_template` + stop ids + sampling defaults. No intermediate checkpoint. Needs `regex` + `jinja2` (lazily imported; training doesn't). |
+| `chat.py`   | multi-turn REPL over `hf.load_hf`: re-renders the whole history each turn, stops on stop ids, shows Qwen3 `<think>` dimmed, `/think` `/no_think` `/system` `/reset` `/prompt`. |
 
 ## Conventions / things to preserve
 
@@ -105,14 +107,15 @@ config. A reveal.js slide deck lives at `docs/presentation.html`.
   logic into `model.py`. Don't combine `prefix` with `targets` in one call — multimodal loss is
   computed by the caller (`train_mm.caption_loss`), masked to caption tokens.
 - The output LM head is **tied** to `token_emb` via `token_emb.as_linear(x)` in `GPT.__call__`
-  (MLX's weight-tying idiom) — there is deliberately no separate `lm_head` weight to keep in sync.
+  (MLX's weight-tying idiom). Our own models always tie; a separate `lm_head` exists only when
+  `cfg.tie_embeddings=False`, which `hf.py` sets for untied pretrained models (Qwen3-8B+).
 - Defaults give a **~2.7M-param** model. If you change `n_embd`/`n_layer`/`n_head`, update the
   param-count mentions in `README.md` and `config.py` to stay accurate.
 
 ## Generated/ignored files (in `.gitignore`, safe to delete & regenerate)
 
 `.venv/`, `__pycache__/`, `shakespeare.txt` (re-downloads), `ckpt.npz` + `ckpt.json` (retrain),
-`hf_models/` (HF downloads from `hf.py`).
+`hf_models/` (HF downloads from `hf.py`; Qwen3-4B is ~8 GB).
 
 ## When adding features
 

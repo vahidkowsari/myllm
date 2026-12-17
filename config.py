@@ -25,6 +25,10 @@ class Config:
     # several query heads share one K/V head, shrinking the KV cache at inference for a small
     # quality cost. Llama-2-70B, Mistral, Qwen, etc. all do this. Default = plain MHA.
     n_kv_head: int = 6
+    # head_dim = the size of each attention head. 0 = the classic n_embd // n_head (the heads
+    # exactly tile the model width). Some models choose it independently: Qwen3-0.6B has 16
+    # heads of 128 on a 1024-wide model, i.e. attention runs in a 2048-wide space.
+    head_dim: int = 0
     # n_layer = how many transformer blocks are stacked. Depth = reasoning steps.
     n_layer: int = 6
     # dropout = regularization; 0.0 is fine for this tiny dataset.
@@ -46,6 +50,13 @@ class Config:
     # ~8/3*C rule (see model.MLP). A pretrained model's config states it outright
     # ("intermediate_size"), so hf.py sets it explicitly.
     ffn_hidden: int = 0
+    # tie_embeddings: reuse the token-embedding matrix as the output (LM) head — saves
+    # vocab*n_embd parameters. Our models always tie; some pretrained ones (Qwen3-8B+) don't.
+    tie_embeddings: bool = True
+    # prefill_chunk: at generation time the prompt is read into the KV cache this many tokens at
+    # a time (model.GPT._prefill). Smaller = less peak memory for long prompts; no effect on
+    # the results. Irrelevant for training.
+    prefill_chunk: int = 512
 
     # --- attention tweaks (recent-paper experiments) -------------------------
     # use_qk_norm: RMSNorm each attention head's Query and Key vectors before computing Q·Kᵀ
@@ -175,7 +186,8 @@ class Config:
     # Any small Llama-architecture checkpoint should work; SmolLM2-135M is the default.
     hf_repo: str = "HuggingFaceTB/SmolLM2-135M"
     hf_cache_dir: str = "hf_models"         # downloaded config/tokenizer/safetensors live here
-    hf_max_context: int = 2048              # cap the context (block_size); the model allows 8192
+    hf_max_context: int = 8192              # cap the context (block_size); KV cache grows with it
+    hf_chat_repo: str = "Qwen/Qwen3-0.6B"   # default model for chat.py (instruction-tuned)
 
 
 def medium() -> Config:

@@ -69,8 +69,12 @@ def apply_rope(x, cos, sin):
     cos/sin: (T, head_dim/2)
     """
     x1, x2 = mx.split(x, 2, axis=-1)            # the two halves, each (B, n_head, T, head_dim/2)
-    cos = cos[None, None]                        # -> (1, 1, T, head_dim/2) to broadcast
-    sin = sin[None, None]
+    # The angles are computed in float32 (rope_tables) for accuracy, but we multiply in x's own
+    # dtype: a float32 table times a bfloat16 x would silently PROMOTE the result to float32,
+    # and with it everything downstream — the attention scores and the whole KV cache, doubling
+    # their memory. (No effect at all for a float32 model.)
+    cos = cos[None, None].astype(x.dtype)        # -> (1, 1, T, head_dim/2) to broadcast
+    sin = sin[None, None].astype(x.dtype)
     return mx.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], axis=-1)
 
 
@@ -128,9 +132,15 @@ class CausalSelfAttention(nn.Module):
 
     def __init__(self, cfg: Config):
         super().__init__()
-        assert cfg.n_embd % cfg.n_head == 0, "n_embd must be divisible by n_head"
         assert cfg.n_head % cfg.n_kv_head == 0, "n_head must be divisible by n_kv_head"
-        self.head_dim = cfg.n_embd // cfg.n_head
+        if cfg.head_dim:
+            # An explicit head size (Qwen3: 16 heads x 128 = 2048, on a 1024-wide model). The
+            # heads then live in a space of n_head*head_dim, which q_proj projects INTO and the
+            # output projection maps back down from — so it need not equal n_embd at all.
+            self.head_dim = cfg.head_dim
+        else:
+            assert cfg.n_embd % cfg.n_head == 0, "n_embd must be divisible by n_head"
+            self.head_dim = cfg.n_embd // cfg.n_head      # the classic split: heads tile C exactly
         assert self.head_dim % 2 == 0, "head_dim must be even for RoPE"
         self.n_head = cfg.n_head
         self.n_kv_head = cfg.n_kv_head
@@ -142,7 +152,8 @@ class CausalSelfAttention(nn.Module):
         # head counts under GQA: Q gets n_head heads, K and V get n_kv_head heads each.
         self.q_proj = nn.Linear(cfg.n_embd, cfg.n_head * self.head_dim, bias=cfg.bias)
         self.kv_proj = nn.Linear(cfg.n_embd, 2 * cfg.n_kv_head * self.head_dim, bias=cfg.bias)
-        self.proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=cfg.bias)  # out-projection, merged heads
+        # Output projection: the merged heads (n_head*head_dim wide) back to the model width C.
+        self.proj = nn.Linear(cfg.n_head * self.head_dim, cfg.n_embd, bias=cfg.bias)
 
         # QK-Norm (optional): an RMSNorm applied to each head's Query and Key vectors before
         # scoring. It re-scales every head to unit RMS, so Q·Kᵀ can't run away to giant logits —
@@ -213,7 +224,8 @@ class CausalSelfAttention(nn.Module):
         att = self.attn_dropout(att)
 
         y = att @ v                                        # (B, n_head, T, hd)
-        y = y.transpose(0, 2, 1, 3).reshape(B, T, C)       # re-merge the heads -> (B, T, C)
+        y = y.transpose(0, 2, 1, 3).reshape(B, T, self.n_head * hd)   # re-merge the heads
+        # (B, T, n_head*hd), which is (B, T, C) in the classic case; proj maps it to (B, T, C).
         return self.resid_dropout(self.proj(y)), new_cache
 
 
@@ -366,7 +378,10 @@ class GPT(nn.Module):
         self.ln_f = nn.RMSNorm(cfg.n_embd, eps=cfg.norm_eps)
 
         # Weight tying: the output projection (the "LM head") REUSES the token embedding matrix
-        # via `token_emb.as_linear(x)` in forward — there is deliberately no separate lm_head.
+        # via `token_emb.as_linear(x)` in forward, so our own models have no separate lm_head.
+        # Some pretrained models (e.g. Qwen3-8B) were trained with an UNtied head — a second,
+        # independent (vocab, C) matrix — and to run them we need that matrix too.
+        self.lm_head = None if cfg.tie_embeddings else nn.Linear(cfg.n_embd, vocab_size, bias=False)
         self._init_weights()
 
     def _init_weights(self):
@@ -438,8 +453,9 @@ class GPT(nn.Module):
             new_caches.append(cache)
             aux_total = aux_total + aux
         x = self.ln_f(x)
-        # Tied LM head: (B, T, C) -> (B, T, vocab) next-token scores.
-        logits = self.token_emb.as_linear(x)
+        # LM head: (B, T, C) -> (B, T, vocab) next-token scores. Tied (the default) = reuse the
+        # embedding matrix, transposed; untied = a separate learned matrix.
+        logits = self.token_emb.as_linear(x) if self.lm_head is None else self.lm_head(x)
 
         loss = None
         if targets is not None:
@@ -516,6 +532,25 @@ class GPT(nn.Module):
         confident = (entropy < cfg.ent_low) & (varentropy < cfg.vent_low)   # (B, 1)
         return mx.where(confident[:, 0], greedy, sampled)
 
+    def _prefill(self, idx):
+        """
+        Read a whole prompt into a fresh KV cache, `cfg.prefill_chunk` tokens at a time.
+        Returns (logits of the last chunk, caches).
+
+        Why chunks: our attention is written out longhand, so reading T tokens at once builds a
+        (T, T) score matrix for every head — memory that grows with the SQUARE of the prompt
+        length (Qwen3-0.6B, 4000 tokens: 16 heads x 4000 x 4000 floats ≈ 1 GB per intermediate,
+        several per layer). Feeding the prompt through the KV cache in chunks gives each chunk a
+        (chunk, T) matrix instead — the same numbers, a fraction of the memory. It's the same
+        cache-plus-offset path generation uses for one token, just with more tokens per step.
+        """
+        chunk = self.cfg.prefill_chunk
+        caches = None
+        for start in range(0, idx.shape[1], chunk):
+            logits, _, caches = self(idx[:, start:start + chunk], caches=caches)
+            mx.eval(logits, caches)                    # finish this chunk, free its scratch
+        return logits, caches
+
     def generate(self, idx, max_new_tokens: int, temperature: float = 1.0,
                  top_k: int | None = None, top_p: float | None = None,
                  repetition_penalty: float = 1.0, entropy_sampling: bool = False,
@@ -537,11 +572,13 @@ class GPT(nn.Module):
         the cache from scratch only when we don't have one yet, or when the sequence has grown
         past block_size — re-priming on the last block_size tokens keeps every RoPE position
         inside [0, block_size), the range the model was trained on.
+
+        Building the cache from the prompt (the "prefill") goes in chunks; see _prefill.
         """
         caches = None
         for _ in range(max_new_tokens):
             if caches is None or idx.shape[1] > self.block_size:
-                logits, _, caches = self(idx[:, -self.block_size:], caches=None)
+                logits, caches = self._prefill(idx[:, -self.block_size:])
             else:
                 logits, _, caches = self(idx[:, -1:], caches=caches)
 

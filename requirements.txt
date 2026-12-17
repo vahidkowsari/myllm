@@ -1,3 +1,7 @@
 # The entire dependency list. We deliberately keep it tiny.
 mlx>=0.20      # Apple's array framework — runs natively on Apple-Silicon GPU
 numpy          # mlx uses it for some conversions; also handy for inspecting arrays
+
+# Only for running PRETRAINED Hugging Face models (hf.py / chat.py); training needs neither.
+regex          # \p{L}-style unicode classes in HF tokenizers' pre-split patterns
+jinja2         # renders a chat model's own chat_template (tokenizer_config.json)

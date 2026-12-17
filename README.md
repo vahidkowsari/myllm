@@ -109,14 +109,17 @@ comment at the top of `vision.py`.
 
 ## Bonus: run a real pretrained model through the same code
 
-`model.py` is a Llama-style transformer, so it can run real pretrained Llama-family weights.
-`hf.py` downloads **SmolLM2-135M** from Hugging Face (~270 MB, once), maps its safetensors
-directly onto our `GPT` class, and reads its tokenizer with a from-scratch loader built on `bpe.py`:
+`model.py` is a Llama-style transformer, so it can run real pretrained weights: **SmolLM2**
+(a Llama) and **Qwen3**. `hf.py` downloads them from Hugging Face (once), maps their safetensors
+directly onto our `GPT` class, and reads their tokenizer with a from-scratch loader built on
+`bpe.py`. `chat.py` is a multi-turn chat on top, using the model's own chat template.
 
 ```bash
-python hf.py                                       # download + a short demo story
+pip install regex jinja2                           # only needed for the pretrained models
+python hf.py                                       # SmolLM2-135M: download + a short demo story
 python sample.py --hf -i                           # interactive, every sampling flag works
-python sample.py --hf HuggingFaceTB/SmolLM2-135M-Instruct --chat --prompt "What is the capital of France?"
+python chat.py                                     # chat with Qwen3-0.6B (thinking mode: /think)
+python chat.py --repo Qwen/Qwen3-4B-Instruct-2507  # a much stronger chat model (~8 GB)
 python serve.py --hf                               # HTTP API around it
 ```
 
@@ -133,7 +136,8 @@ See the top of `hf.py` and §12 of `docs/ARCHITECTURE.md` for how the weights ar
 | `sft.py`    | post-training: instruction-tune the base model on loss-masked (instruction, response) pairs |
 | `serve.py`  | a tiny stdlib HTTP completion API (`POST /complete`, with optional SSE streaming) around a checkpoint |
 | `sample.py` | autoregressive generation (`-i` = interactive REPL, `--chat` = instruction mode, `--hf` = pretrained model) |
-| `hf.py`     | loads pretrained Hugging Face weights (SmolLM2-135M) straight into our `GPT` + its tokenizer |
+| `hf.py`     | loads pretrained Hugging Face weights (SmolLM2, Qwen3) straight into our `GPT`, plus their tokenizer and chat format |
+| `chat.py`   | multi-turn chat with a pretrained instruction-tuned model (Qwen3), thinking mode included |
 | `vision.py` | multimodal demo: synthetic shape images, `PatchEmbed` (image→vectors), and the captioning model |
 | `train_mm.py`| trains the image→caption model from scratch (loss-masked captions, like SFT) |
 | `sample_mm.py`| captions fresh random images, drawn in color in the terminal |

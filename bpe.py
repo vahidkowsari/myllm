@@ -114,17 +114,42 @@ class BPETokenizer:
 #
 # A trained model only works with the exact tokenizer it was trained with: token id 1234 must mean
 # the same chunk of text to us as it did during its training. Hugging Face ships that tokenizer as
-# `tokenizer.json`. Underneath it is the SAME algorithm as BPETokenizer above (bytes, then replay
-# merges earliest-first); it just adds three practical layers on top:
+# `tokenizer.json`, which is a dump of a whole PIPELINE:
 #
-#   1. a regex PRE-SPLIT: text is first cut into word-ish chunks (" the", " cat", ".", "\n") and
-#      BPE runs inside each chunk separately, so a merge can never glue the end of one word to
-#      the start of the next. (SmolLM2 also cuts every digit into its own chunk: "2024" -> 2,0,2,4.)
-#   2. a printable spelling of bytes: tokenizer.json stores tokens as *strings*, so GPT-2 maps
+#     normalizer -> pre_tokenizer -> model (BPE) -> decoder
+#
+# The `model` stage is the SAME algorithm as BPETokenizer above (bytes, then replay merges
+# earliest-first). The stages around it are the practical additions:
+#
+#   1. NORMALIZER (Qwen3: "NFC"): Unicode has several byte sequences for the same visible text
+#      ("é" as one code point, or "e" + a combining accent). NFC picks the composed one, so the
+#      same-looking text always gets the same tokens.
+#   2. PRE-TOKENIZER: one or more regexes cut the text into word-ish chunks (" the", " cat", ".")
+#      and BPE runs inside each chunk separately, so a merge never glues the end of one word to
+#      the start of the next. Every stage works the same way — "split the text around each match
+#      of pattern P, keeping the matches as chunks" — they only differ in P:
+#        - ByteLevel (SmolLM2): GPT-2's built-in pattern, GPT2_PATTERN below;
+#        - Digits    (SmolLM2): every digit is its own chunk, "2024" -> 2,0,2,4;
+#        - Split     (Qwen3):   a pattern stored right in the file.
+#   3. A printable spelling of bytes: tokenizer.json stores tokens as *strings*, so GPT-2 maps
 #      each of the 256 byte values to a visible unicode character (a space becomes "Ġ", a newline
 #      "Ċ"). That's why HF vocab entries look like "Ġthe". We undo the mapping to get raw bytes.
-#   3. SPECIAL tokens like "<|endoftext|>" / "<|im_start|>" that are matched literally and never
-#      split by BPE.
+#   4. SPECIAL ("added") tokens like "<|endoftext|>" / "<|im_start|>" / "<think>", matched
+#      literally before anything else and never split.
+import unicodedata
+
+# GPT-2's pre-split pattern (what a ByteLevel pre-tokenizer with use_regex applies). \p{L} = any
+# letter, \p{N} = any number, in any script — these need the `regex` package, as Python's
+# built-in `re` has no \p{...} classes.
+GPT2_PATTERN = (
+    r"'s|'t|'re|'ve|'m|'ll|'d"         # common English contractions
+    r"| ?\p{L}+"                       # a word, with its leading space
+    r"| ?\p{N}+"                       # a number, with its leading space
+    r"| ?[^\s\p{L}\p{N}]+"             # punctuation / symbols
+    r"|\s+(?!\S)"                      # trailing whitespace (not the space before a word)
+    r"|\s+"                            # any other whitespace
+)
+DIGIT_PATTERN = r"\p{N}"               # Digits(individual_digits=True): one chunk per digit
 
 
 def bytes_to_unicode() -> dict[int, str]:
@@ -146,70 +171,86 @@ def bytes_to_unicode() -> dict[int, str]:
     return table
 
 
-# The GPT-2 pre-split pattern, with one stdlib substitution. The original uses \p{L} ("any
-# letter") and \p{N} ("any number"), which needs the third-party `regex` module; with Python's
-# `re` we spell letter as [^\W\d_] ("a word char that isn't a digit or underscore") and number
-# as \d. Identical for ordinary text; it can differ on exotic unicode numerals.
-_LETTER, _NUMBER = r"[^\W\d_]", r"\d"
-GPT2_SPLIT = re.compile(
-    r"'s|'t|'re|'ve|'m|'ll|'d"                      # common English contractions
-    rf"| ?{_LETTER}+"                               # a word, with its leading space
-    rf"| ?{_NUMBER}+"                               # a number, with its leading space
-    rf"| ?(?:(?!{_LETTER}|{_NUMBER})[^\s])+"         # punctuation / symbols
-    r"|\s+(?!\S)"                                   # trailing whitespace (not before a word)
-    r"|\s+"                                         # any other whitespace
-)
+def split_isolated(pieces: list[str], pattern) -> list[str]:
+    """
+    One pre-tokenizer stage: cut every piece around each match of `pattern`, keeping both the
+    matches and the text between them as separate chunks ("Isolated" in HF terms).
+    """
+    out = []
+    for piece in pieces:
+        pos = 0
+        for m in pattern.finditer(piece):
+            if m.start() > pos:
+                out.append(piece[pos:m.start()])        # the gap before the match
+            out.append(m.group())                       # the match itself
+            pos = m.end()
+        if pos < len(piece):
+            out.append(piece[pos:])
+    return out
 
 
 class HFTokenizer(BPETokenizer):
     """
     A pretrained byte-level BPE read from a Hugging Face `tokenizer.json` (GPT-2 / Llama-3 /
     SmolLM / Qwen style). It fills in the same `merges` and `vocab` tables BPETokenizer learns
-    in train(), so encoding each chunk is literally BPETokenizer.encode — we only add the
-    pre-split and special tokens around it.
+    in train(), so encoding each chunk is literally BPETokenizer's merge loop — we only add the
+    normalizer, the pre-split and special tokens around it.
 
-    One subtlety: BPETokenizer.encode applies the merge with the LOWEST new id first, which
-    assumes merged ids were handed out in merge order. That holds for HF tokenizers trained
-    this way (SmolLM2's are strictly increasing), and from_file checks it.
+    One subtlety: that loop applies the merge with the LOWEST new id first, which assumes merged
+    ids were handed out in merge order. That holds for HF tokenizers trained this way (SmolLM2's
+    and Qwen3's are strictly increasing), and from_file checks it.
     """
 
     @staticmethod
-    def check_pipeline(spec: dict) -> bool:
+    def read_pipeline(spec: dict):
         """
-        tokenizer.json describes a whole pipeline (normalizer -> pre_tokenizer -> model ->
-        decoder), and other tokenizers plug different stages in: Llama-2 uses "Metaspace" ("▁"
-        instead of "Ġ") with byte_fallback, BERT uses WordPiece, many add a normalizer. Any of
+        Check the tokenizer.json pipeline is one we implement, and return
+        (normalize: bool, pre-split patterns: list[str]).
+
+        Other tokenizers plug in different stages: Llama-2 uses "Metaspace" ("▁" instead of
+        "Ġ") with byte_fallback, BERT uses WordPiece, others lowercase or strip accents. Any of
         those would LOAD fine here and then quietly produce wrong ids, so we accept only the
         stages this class implements, and fail loudly on anything else.
-        Returns whether the pre-tokenizer isolates digits (SmolLM2: yes).
         """
         model = spec["model"]
         assert model["type"] == "BPE", f"model {model['type']!r}: only BPE is implemented"
         assert not model.get("byte_fallback"), "byte_fallback BPE (Llama-2 style) not implemented"
         assert not model.get("continuing_subword_prefix") and not model.get("end_of_word_suffix")
-        assert spec.get("normalizer") is None, f"normalizer {spec['normalizer']} not implemented"
         assert (spec.get("decoder") or {}).get("type") == "ByteLevel", "decoder must be ByteLevel"
+
+        norm = spec.get("normalizer")
+        assert norm is None or norm == {"type": "NFC"}, f"normalizer {norm} not implemented"
 
         pre = spec.get("pre_tokenizer") or {}
         stages = pre["pretokenizers"] if pre.get("type") == "Sequence" else [pre]
-        split_digits = False
-        for stage in stages:
-            if stage.get("type") == "Digits" and stage.get("individual_digits"):
-                split_digits = True
-            elif stage.get("type") == "ByteLevel" and stage.get("use_regex", True) \
-                    and not stage.get("add_prefix_space"):
-                pass                                     # = GPT2_SPLIT + the byte table
+        patterns = []
+        for st in stages:
+            kind = st.get("type")
+            if kind == "Digits" and st.get("individual_digits"):
+                patterns.append(DIGIT_PATTERN)
+            elif kind == "Split" and st.get("behavior") == "Isolated" and not st.get("invert") \
+                    and "Regex" in st["pattern"]:
+                patterns.append(st["pattern"]["Regex"])  # Qwen3: the pattern ships in the file
+            elif kind == "ByteLevel" and not st.get("add_prefix_space"):
+                if st.get("use_regex", True):
+                    patterns.append(GPT2_PATTERN)        # SmolLM2: GPT-2's built-in pattern
+                # (use_regex false = just the byte table, which every ByteLevel tokenizer gets)
             else:
-                raise AssertionError(f"pre_tokenizer stage {stage} is not implemented")
-        assert stages and stages[-1].get("type") == "ByteLevel", "expected a ByteLevel pre-split"
-        return split_digits
+                raise AssertionError(f"pre_tokenizer stage {st} is not implemented")
+        assert stages and stages[-1].get("type") == "ByteLevel", "expected a ByteLevel tokenizer"
+        return norm is not None, patterns
 
     @classmethod
     def from_file(cls, path: str):
+        import regex                                     # \p{L} support; only needed here
         with open(path, "r", encoding="utf-8") as f:
             spec = json.load(f)
-        split_digits = cls.check_pipeline(spec)         # refuse pipelines we don't implement
+        normalize, patterns = cls.read_pipeline(spec)   # refuse pipelines we don't implement
         tok = cls()
+        tok.normalize = normalize
+        tok.pre_split = [regex.compile(p) for p in patterns]
+        tok.cache = {}                                   # chunk -> ids; words repeat a lot
+
         str_to_id = spec["model"]["vocab"]              # {"Ġthe": 260, ...} printable spelling
         byte_of = {ch: b for b, ch in bytes_to_unicode().items()}   # 'Ġ' -> 32, inverse table
 
@@ -221,7 +262,7 @@ class HFTokenizer(BPETokenizer):
         for text, i in tok.special.items():
             tok.vocab[i] = text.encode("utf-8")
         # The 256 base tokens: raw byte value -> its token id. (Unlike BPETokenizer, where byte b
-        # is simply id b, a pretrained vocab puts them wherever it likes — here ids 17..251.)
+        # is simply id b, a pretrained vocab puts them wherever it likes: SmolLM2 uses 17..251.)
         tok.byte_id = {byte_of[s]: i for s, i in str_to_id.items() if len(s) == 1}
 
         # merges: "Ġ t" means tokens "Ġ" and "t" combine into the token "Ġt".
@@ -230,9 +271,8 @@ class HFTokenizer(BPETokenizer):
             tok.merges[(str_to_id[a], str_to_id[b])] = str_to_id[a + b]
         order = list(tok.merges.values())
         assert all(x < y for x, y in zip(order, order[1:])), \
-            "merged ids are not in merge order; BPETokenizer.encode's priority rule would break"
+            "merged ids are not in merge order; BPETokenizer's priority rule would break"
 
-        tok.split_digits = split_digits
         if tok.special:                                  # longest first, so no prefix steals
             names = sorted(tok.special, key=len, reverse=True)
             tok.special_re = re.compile("(" + "|".join(map(re.escape, names)) + ")")
@@ -242,24 +282,26 @@ class HFTokenizer(BPETokenizer):
 
     def _encode_chunk(self, chunk: str) -> list[int]:
         """BPE inside one pre-split chunk: bytes -> base token ids -> replay merges."""
-        ids = [self.byte_id[b] for b in chunk.encode("utf-8") if b in self.byte_id]
-        return self._apply_merges(ids)                   # the exact loop BPETokenizer uses
+        if chunk not in self.cache:
+            ids = [self.byte_id[b] for b in chunk.encode("utf-8") if b in self.byte_id]
+            self.cache[chunk] = self._apply_merges(ids)  # the exact loop BPETokenizer uses
+        return self.cache[chunk]
 
     def encode(self, text: str) -> list[int]:
-        """Text -> ids: peel off special tokens, pre-split the rest, BPE each chunk."""
+        """Text -> ids: special tokens, then normalize, pre-split, and BPE each chunk."""
         parts = self.special_re.split(text) if self.special_re else [text]
         ids = []
         for part in parts:
             if part in self.special:
-                ids.append(self.special[part])           # e.g. "<|im_start|>" -> 1, as-is
+                ids.append(self.special[part])           # e.g. "<|im_start|>" -> its id, as-is
                 continue
-            if self.split_digits:                        # "in 2024" -> "in ", "2","0","2","4"
-                pieces = re.split(r"(\d)", part)
-            else:
-                pieces = [part]
-            for piece in pieces:
-                for chunk in GPT2_SPLIT.findall(piece):
-                    ids.extend(self._encode_chunk(chunk))
+            if self.normalize:
+                part = unicodedata.normalize("NFC", part)
+            chunks = [part]
+            for pattern in self.pre_split:               # each stage refines the chunks
+                chunks = split_isolated(chunks, pattern)
+            for chunk in chunks:
+                ids.extend(self._encode_chunk(chunk))
         return ids
 
     # decode() is inherited unchanged: glue each token's bytes together, then UTF-8 decode.
@@ -267,7 +309,6 @@ class HFTokenizer(BPETokenizer):
     @property
     def vocab_size(self):
         return max(self.vocab) + 1
-
 
 if __name__ == "__main__":
     # Quick demo: train a small BPE on a snippet and show the compression vs. raw bytes.
