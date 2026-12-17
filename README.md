@@ -123,7 +123,9 @@ python chat.py --repo Qwen/Qwen3-4B-Instruct-2507  # a much stronger chat model 
 python serve.py --hf                               # HTTP API around it
 ```
 
-See the top of `hf.py` and §12 of `docs/ARCHITECTURE.md` for how the weights are mapped.
+**[`docs/PRETRAINED.md`](docs/PRETRAINED.md)** has the full usage guide (chat commands, which
+model to pick), what changed compared to the baseline myllm, and how it was verified. §12 of
+`docs/ARCHITECTURE.md` is the technical reference.
 
 ## Files
 

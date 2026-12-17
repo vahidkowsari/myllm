@@ -68,6 +68,7 @@ for real prose/code.
 Full end-to-end reference (math, every module, config table, training/sampling internals):
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Keep it in sync when you change architecture or
 config. A reveal.js slide deck lives at `docs/presentation.html`.
+Pretrained-model usage + change summary: [`docs/PRETRAINED.md`](docs/PRETRAINED.md) (keep in sync with `hf.py`/`chat.py`).
 
 ## Layout (read in this order to understand it)
 

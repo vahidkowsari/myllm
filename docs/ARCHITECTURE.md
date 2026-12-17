@@ -701,6 +701,7 @@ Everything else in the repo trains its own model. `hf.py` loads one somebody els
 `python hf.py` downloads SmolLM2-135M once to `hf_models/` and generates a short story;
 `sample.py --hf [REPO]` and `serve.py --hf [REPO]` give any supported model every sampling flag,
 `-i`, `--quantize` and `--chat`; `chat.py` is a multi-turn chat (Qwen3-0.6B by default).
+For usage and a summary of the changes, see [`PRETRAINED.md`](PRETRAINED.md).
 
 It works because a trained model is just *an architecture plus a dict of named arrays*. SmolLM2
 is a Llama, and `model.py` is Llama-style already, so loading is three translations:
