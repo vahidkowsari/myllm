@@ -78,9 +78,12 @@ def main():
     gen_kwargs = dict(temperature=temperature, top_k=top_k or None, top_p=top_p or None,
                       repetition_penalty=args.repetition_penalty)
 
-    think_open = tok.special.get("<think>")             # None for models without thinking
+    # Thinking support: the <think> token alone isn't proof (Qwen3-*-Instruct-2507 has it in its
+    # vocab but never thinks); a template that reads `enable_thinking` is.
+    can_think = "enable_thinking" in chat.template
+    think_open = tok.special.get("<think>")             # still used to dim any <think> output
     think_close = tok.special.get("</think>")
-    thinking = think_open is not None and not args.no_think
+    thinking = can_think and not args.no_think
 
     def fresh(system):
         return [{"role": "system", "content": system}] if system else []
@@ -89,7 +92,7 @@ def main():
     messages = fresh(system)
     last_prompt = ""
     print(f"sampling: temperature={temperature} top_k={top_k} top_p={top_p}"
-          + (f" | thinking {'on' if thinking else 'off'} (/think, /no_think)" if think_open else "")
+          + (f" | thinking {'on' if thinking else 'off'} (/think, /no_think)" if can_think else "")
           + " | /reset /system /prompt /quit")
 
     while True:
@@ -105,7 +108,7 @@ def main():
         if line in ("/quit", "/exit"):
             return
         if line in ("/think", "/no_think"):
-            if think_open is None:
+            if not can_think:
                 print("(this model has no thinking mode)")
             else:
                 thinking = line == "/think"
@@ -126,7 +129,7 @@ def main():
 
         # --- one turn: render everything, tokenize, generate ---
         messages.append({"role": "user", "content": line})
-        options = {"enable_thinking": thinking} if think_open is not None else {}
+        options = {"enable_thinking": thinking} if can_think else {}
         last_prompt = chat.render(messages, **options)
         ids = tok.encode(last_prompt)
         if args.show_prompt:
