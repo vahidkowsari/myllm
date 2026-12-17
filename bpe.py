@@ -173,11 +173,42 @@ class HFTokenizer(BPETokenizer):
     this way (SmolLM2's are strictly increasing), and from_file checks it.
     """
 
+    @staticmethod
+    def check_pipeline(spec: dict) -> bool:
+        """
+        tokenizer.json describes a whole pipeline (normalizer -> pre_tokenizer -> model ->
+        decoder), and other tokenizers plug different stages in: Llama-2 uses "Metaspace" ("▁"
+        instead of "Ġ") with byte_fallback, BERT uses WordPiece, many add a normalizer. Any of
+        those would LOAD fine here and then quietly produce wrong ids, so we accept only the
+        stages this class implements, and fail loudly on anything else.
+        Returns whether the pre-tokenizer isolates digits (SmolLM2: yes).
+        """
+        model = spec["model"]
+        assert model["type"] == "BPE", f"model {model['type']!r}: only BPE is implemented"
+        assert not model.get("byte_fallback"), "byte_fallback BPE (Llama-2 style) not implemented"
+        assert not model.get("continuing_subword_prefix") and not model.get("end_of_word_suffix")
+        assert spec.get("normalizer") is None, f"normalizer {spec['normalizer']} not implemented"
+        assert (spec.get("decoder") or {}).get("type") == "ByteLevel", "decoder must be ByteLevel"
+
+        pre = spec.get("pre_tokenizer") or {}
+        stages = pre["pretokenizers"] if pre.get("type") == "Sequence" else [pre]
+        split_digits = False
+        for stage in stages:
+            if stage.get("type") == "Digits" and stage.get("individual_digits"):
+                split_digits = True
+            elif stage.get("type") == "ByteLevel" and stage.get("use_regex", True) \
+                    and not stage.get("add_prefix_space"):
+                pass                                     # = GPT2_SPLIT + the byte table
+            else:
+                raise AssertionError(f"pre_tokenizer stage {stage} is not implemented")
+        assert stages and stages[-1].get("type") == "ByteLevel", "expected a ByteLevel pre-split"
+        return split_digits
+
     @classmethod
-    def from_file(cls, path: str, split_digits: bool | None = None):
+    def from_file(cls, path: str):
         with open(path, "r", encoding="utf-8") as f:
             spec = json.load(f)
-        assert spec["model"]["type"] == "BPE", "only BPE tokenizers are supported"
+        split_digits = cls.check_pipeline(spec)         # refuse pipelines we don't implement
         tok = cls()
         str_to_id = spec["model"]["vocab"]              # {"Ġthe": 260, ...} printable spelling
         byte_of = {ch: b for b, ch in bytes_to_unicode().items()}   # 'Ġ' -> 32, inverse table
@@ -201,9 +232,6 @@ class HFTokenizer(BPETokenizer):
         assert all(x < y for x, y in zip(order, order[1:])), \
             "merged ids are not in merge order; BPETokenizer.encode's priority rule would break"
 
-        # Does the pre-tokenizer isolate digits (SmolLM2: yes)? Read it from the file.
-        if split_digits is None:
-            split_digits = '"Digits"' in json.dumps(spec.get("pre_tokenizer"))
         tok.split_digits = split_digits
         if tok.special:                                  # longest first, so no prefix steals
             names = sorted(tok.special, key=len, reverse=True)

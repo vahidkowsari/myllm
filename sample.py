@@ -97,6 +97,33 @@ def load_from_args(args):
     return model, encode, decode, PROMPT_TEMPLATE, EOT
 
 
+class StreamDecoder:
+    """
+    Turns a stream of token ids into a stream of text WITHOUT broken characters.
+
+    With a byte-level BPE, one character can span several tokens: a thin space (U+2009) is the 3
+    UTF-8 bytes e2 80 89, which SmolLM2 splits into the tokens "âĢ" (e2 80) and "ī" (89). Decoding
+    each token on its own turns the incomplete first half into the replacement character "�".
+
+    So we hold tokens back while their text ends in "�" (an incomplete character), and release
+    them once the following token completes it. A real decoding error (bytes that never become
+    a valid character) is flushed after a few tokens, since UTF-8 characters are at most 4 bytes.
+    Harmless for the char tokenizer: every token is a whole character, so nothing is ever held.
+    """
+
+    def __init__(self, decode):
+        self.decode, self.pending = decode, []
+
+    def push(self, token_id) -> str:
+        """Add one token; return the text that is now safe to show (possibly "")."""
+        self.pending.append(token_id)
+        text = self.decode(self.pending)
+        if text.endswith("\ufffd") and len(self.pending) < 4:
+            return ""                                      # wait for the rest of the character
+        self.pending = []
+        return text
+
+
 class StopStreamer:
     """
     Streams generated characters to `emit`, but stops at a `stop` string and never prints it.
@@ -135,12 +162,14 @@ def generate_reply(model, encode, decode, user_prompt, args, gen_kwargs, on_char
     """
     text = args.template.format(instruction=user_prompt) if args.chat else user_prompt
     idx = mx.array(encode(text) or encode("\n"))[None]
+    text_of = StreamDecoder(decode).push                   # token id -> complete characters
     if args.chat:
         streamer = StopStreamer(args.stop, on_char)
-        model.generate(idx, args.tokens, on_token=lambda t: streamer.feed(decode([t])), **gen_kwargs)
+        model.generate(idx, args.tokens, on_token=lambda t: streamer.feed(text_of(t)), **gen_kwargs)
         streamer.close()
     else:
-        model.generate(idx, args.tokens, on_token=lambda t: on_char(decode([t])) or False, **gen_kwargs)
+        model.generate(idx, args.tokens, on_token=lambda t: on_char(text_of(t)) or False,
+                       **gen_kwargs)
 
 
 def run_once(model, encode, decode, args, gen_kwargs):

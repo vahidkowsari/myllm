@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import mlx.core as mx
 
 from config import config
-from sample import load_from_args, StopStreamer
+from sample import load_from_args, StopStreamer, StreamDecoder
 
 
 class Generator:
@@ -63,16 +63,19 @@ class Generator:
         text = self.template.format(instruction=prompt) if chat else prompt
         idx = mx.array(self.encode(text) or self.encode("\n"))[None]
 
+        text_of = StreamDecoder(self.decode).push         # token id -> complete characters
+        emit_text = emit
+        emit = lambda chunk: emit_text(chunk) if chunk else None   # skip "" (a held-back char)
         if chat:
             # Stop cleanly at the end-of-turn marker and never emit it (StopStreamer holds back the
             # trailing characters until they're proven not to be the start of the marker).
             streamer = StopStreamer(self.stop, emit)
             self.model.generate(idx, o["max_tokens"],
-                                on_token=lambda t: streamer.feed(self.decode([t])), **gen_kwargs)
+                                on_token=lambda t: streamer.feed(text_of(t)), **gen_kwargs)
             streamer.close()
         else:
             self.model.generate(idx, o["max_tokens"],
-                                on_token=lambda t: emit(self.decode([t])) or False, **gen_kwargs)
+                                on_token=lambda t: emit(text_of(t)) or False, **gen_kwargs)
 
 
 def make_handler(gen: Generator):

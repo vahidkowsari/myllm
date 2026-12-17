@@ -37,6 +37,7 @@ import mlx.core as mx
 from bpe import HFTokenizer
 from config import Config, config
 from model import GPT
+from sample import StreamDecoder
 
 # Chat format. A base model just continues text; an *instruction-tuned* one (e.g.
 # SmolLM2-135M-Instruct) was fine-tuned on conversations written in a fixed markup, "ChatML",
@@ -191,11 +192,12 @@ def main():
     print(f"prompt -> {len(ids)} tokens: {[tok.decode([i]) for i in ids]}\n")
     print(args.prompt, end="", flush=True)
     eos = tok.special.get("<|endoftext|>")             # the base model's "document ends here"
+    text_of = StreamDecoder(tok.decode).push             # never print half a character
 
     def show(t):
         if t == eos:
             return True                                  # stop instead of starting a new document
-        print(tok.decode([t]), end="", flush=True)
+        print(text_of(t), end="", flush=True)
         return False
 
     model.generate(mx.array(ids)[None], args.tokens, temperature=args.temperature, top_k=40,
