@@ -176,7 +176,8 @@ def medium() -> Config:
         dtype="bfloat16",                                # half-precision weights -> fits in memory
         use_grad_checkpoint=True,                        # recompute activations -> fits in memory
         use_qk_norm=True,                                # stability matters more at this scale
-        tokenizer="bpe", bpe_vocab_size=2048,            # subwords: real tokens + far more context
+        # tokenizer="bpe", bpe_vocab_size=2048,            # subwords: real tokens + far more context
+        tokenizer="bpe", bpe_vocab_size=1024,            # subwords: real tokens + far more context
         batch_size=32,                                   # bigger model -> smaller batch to fit
         max_iters=20000, warmup_iters=400,               # more steps for the larger capacity
     )
