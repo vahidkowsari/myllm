@@ -105,7 +105,15 @@ def main():
     # The whole training step, compiled. `mx.compile` traces the lazy graph once and fuses it
     # into a single optimized kernel; capturing model + optimizer state as inputs AND outputs
     # is how MLX knows those arrays are updated in place across calls.
-    state = [model.state, optimizer.state]
+    #
+    # The third entry, `mx.random.state`, is easy to forget and essential: dropout draws fresh
+    # random numbers on every step, and MLX's random numbers come from a global key that is
+    # itself an array that changes each time you sample. If that key is not listed here, the
+    # compiled graph bakes in whatever key it saw while tracing and loses track of the real one.
+    # MLX then crashes a few steps in with a cryptic
+    # `IndexError: unordered_map::at: key not found`. Rule of thumb: any compiled function
+    # that uses randomness must capture `mx.random.state` as both input and output.
+    state = [model.state, optimizer.state, mx.random.state]
 
     @partial(mx.compile, inputs=state, outputs=state)
     def step(x, y):
@@ -114,8 +122,14 @@ def main():
         optimizer.update(model, grads)                  # nudge every weight against its gradient
         # Decoupled weight decay (the "W" in AdamW): pull weights gently toward zero, but only
         # where the mask is 1 (the weight matrices).  w <- w - lr * weight_decay * w
+        #
+        # The `.astype(w.dtype)` matters under bfloat16 training. `lr` is a float32 array, and
+        # MLX (like NumPy) "promotes" mixed-precision math to the wider type, so bf16 - fp32 gives
+        # fp32. Without the cast, the very first step would quietly turn every weight matrix (and
+        # then Adam's moments) into float32, throwing away the memory savings `dtype` was for.
+        # Casting back keeps each weight in the precision it started in.
         lr = optimizer.learning_rate
-        decayed = [(name, w - lr * config.weight_decay * decay_mask[name] * w)
+        decayed = [(name, (w - lr * config.weight_decay * decay_mask[name] * w).astype(w.dtype))
                    for name, w in tree_flatten(model.parameters())]
         model.update(tree_unflatten(decayed))
         return loss

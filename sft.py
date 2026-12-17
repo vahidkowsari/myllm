@@ -164,7 +164,10 @@ def main():
     decay_mask = build_decay_mask(model.parameters())
     loss_and_grad = nn.value_and_grad(model, sft_loss)
 
-    state = [model.state, optimizer.state]
+    # Same compiled step as train.py. `mx.random.state` is captured because dropout samples
+    # random numbers inside the compiled graph (see the comment in train.py for why leaving it
+    # out crashes with `unordered_map::at: key not found`).
+    state = [model.state, optimizer.state, mx.random.state]
 
     @partial(mx.compile, inputs=state, outputs=state)
     def step(x, y, m):
@@ -172,7 +175,9 @@ def main():
         grads, _ = optim.clip_grad_norm(grads, config.grad_clip)
         optimizer.update(model, grads)
         lr = optimizer.learning_rate
-        decayed = [(name, w - lr * config.weight_decay * decay_mask[name] * w)
+        # `.astype(w.dtype)`: lr is float32, so without the cast bf16 weights would be silently
+        # promoted to float32 (see train.py).
+        decayed = [(name, (w - lr * config.weight_decay * decay_mask[name] * w).astype(w.dtype))
                    for name, w in tree_flatten(model.parameters())]
         model.update(tree_unflatten(decayed))
         return loss

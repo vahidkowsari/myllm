@@ -310,10 +310,14 @@ the forward pass **and** computes gradients of the loss w.r.t. every parameter i
 The entire step — forward, backward, grad clip, optimizer update, weight decay — is wrapped in
 `mx.compile`, which traces the lazy graph once and fuses it into a single optimized kernel (a
 significant speedup). Model and optimizer state are captured as both `inputs` and `outputs` so
-MLX knows those arrays are updated in place across calls:
+MLX knows those arrays are updated in place across calls. So is `mx.random.state`, the global
+random key. Dropout samples random numbers inside the step, and that key is itself an array that
+changes each time you sample. Leave it out and the compiled graph keeps the key it saw while
+tracing, then crashes a few steps in with `IndexError: unordered_map::at: key not found`. Any
+compiled function that uses randomness must capture it:
 
 ```python
-state = [model.state, optimizer.state]
+state = [model.state, optimizer.state, mx.random.state]
 
 @partial(mx.compile, inputs=state, outputs=state)
 def step(x, y):
@@ -341,7 +345,10 @@ uniformly, so AdamW's built-in `weight_decay` is turned **off** and decay is app
 
 - `build_decay_mask` precomputes a flat `{param_name: 1.0 or 0.0}` map. The rule "2-D **and** not
   the token embedding" cleanly selects exactly the Linear weights.
-- Inside the step: `w ← w − lr · weight_decay · mask · w`.
+- Inside the step: `w ← w − lr · weight_decay · mask · w`, then `.astype(w.dtype)`. The cast
+  matters under bf16: `lr` is a float32 array, and mixed-precision math promotes to the wider
+  type, so without it the first step would silently turn every bf16 weight (and then Adam's
+  moments) into float32.
 
 This is the "W" in AdamW, made selective.
 
