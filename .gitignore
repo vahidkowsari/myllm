@@ -19,3 +19,6 @@ tinystories.txt
 
 # pretrained Hugging Face models downloaded by hf.py
 hf_models/
+
+# personal notes
+jku/
