@@ -37,7 +37,7 @@ Commands while chatting:
 
 | command | what it does |
 |---------|--------------|
-| `/think`, `/no_think` | thinking (reasoning) mode on/off, for models that have it (Qwen3-0.6B/4B/8B); see §3 |
+| `/think`, `/no_think` | thinking (reasoning) mode on/off, for the hybrid models (Qwen3-0.6B/4B/8B); see §3 |
 | `/system <text>` | start over with a new system prompt |
 | `/reset` | forget the conversation |
 | `/prompt` | show the full prompt text of the last turn: the model's **input**, before it replied |
@@ -74,8 +74,14 @@ Measured on an M4 Max (64 GB) with myllm's own code:
 | `HuggingFaceTB/SmolLM2-135M` | 270 MB | fast | seeing a base model continue text; it loops easily |
 | `HuggingFaceTB/SmolLM2-135M-Instruct` | 270 MB | fast | the smallest chat model: well-formed, often wrong |
 | `Qwen/Qwen3-0.6B` | 1.5 GB | ~170 tok/s | watching a model **think** (`<think>` shown dimmed) |
-| `Qwen/Qwen3-4B-Instruct-2507` | 8 GB | ~46 tok/s | **real chat**: good answers, no thinking mode |
-| `Qwen/Qwen3-4B`, `Qwen/Qwen3-8B` | 8 / 16 GB | untested | thinking *and* strong answers (8B: untied head) |
+| `Qwen/Qwen3-4B-Instruct-2507` | 8 GB | ~46 tok/s | **real chat**: good answers, **never** thinks |
+| `Qwen/Qwen3-4B-Thinking-2507` | 8 GB | untested (same size as above) | **always** thinks; stronger reasoning |
+| `Qwen/Qwen3-4B`, `Qwen/Qwen3-8B` | 8 / 16 GB | untested | hybrid: thinking switchable (8B: untied head) |
+
+**Qwen3's thinking comes in three flavours.** The original Qwen3 models (April 2025) are
+*hybrid*: one model, thinking switchable with `/think` / `/no_think`. The **2507** update (July
+2025) split each size into two models: `-Instruct-2507` never thinks and `-Thinking-2507` always
+does. `chat.py` reads which one it has from the chat template and shows it on the start-up line.
 
 Speed falls as the conversation grows (Qwen3-0.6B: ~70 tok/s at 4,000 tokens of context),
 because every new token attends to the whole history.
@@ -139,7 +145,13 @@ the weights, and the text in the context selects which learned behaviour comes n
 principle as a system prompt, or as `--chat` itself: context steers behaviour, and the computation
 stays the same.
 
-Three ways to turn thinking off, all of them text:
+The always-thinking `-Thinking-2507` models use the same trick in the opposite direction: their
+template ends the prompt with `<|im_start|>assistant\n<think>\n`, an **open** block. The model
+never generates `<think>` at all; it starts mid-reasoning and only generates the closing
+`</think>`. (`chat.py` checks for this, so the reasoning is still dimmed and a cut-off one is still
+dropped from the history.)
+
+Three ways to turn thinking off in a hybrid model, all of them text:
 - **`/no_think` in `chat.py`**: `enable_thinking=False` for the template, which pre-fills the empty
   block as above.
 - **Typing `/no_think` inside your message** (Qwen3's "soft switch"): nothing is pre-filled. The

@@ -7,7 +7,7 @@ chat.py — a multi-turn chat with a pretrained instruction-tuned model, on OUR 
     python chat.py --quantize 4                       # 4-bit weights: ~4x smaller, faster
 
 Commands while chatting:
-    /think  /no_think   turn Qwen3's reasoning ("thinking") mode on / off
+    /think  /no_think   turn Qwen3's reasoning ("thinking") mode on / off (hybrid models only)
     /system <text>      start over with a new system prompt
     /reset              forget the conversation
     /prompt             show the full prompt text of the last turn
@@ -78,9 +78,16 @@ def main():
     gen_kwargs = dict(temperature=temperature, top_k=top_k or None, top_p=top_p or None,
                       repetition_penalty=args.repetition_penalty)
 
-    # Thinking support: the <think> token alone isn't proof (Qwen3-*-Instruct-2507 has it in its
-    # vocab but never thinks); a template that reads `enable_thinking` is.
+    # Thinking support comes in three flavours, all decided by the TEMPLATE (the <think> token
+    # being in the vocab proves nothing — every Qwen3 has it):
+    #   switchable (Qwen3-0.6B/4B/8B): the template reads `enable_thinking`;
+    #   always     (Qwen3-*-Thinking-2507): the template itself opens the block — the prompt
+    #              ends with "<think>\n", so the model starts mid-reasoning and only ever
+    #              generates the closing </think>;
+    #   never      (Qwen3-*-Instruct-2507): neither.
     can_think = "enable_thinking" in chat.template
+    probe = chat.render([{"role": "user", "content": "hi"}]).rstrip()
+    always_thinks = probe.endswith("<think>")
     think_open = tok.special.get("<think>")             # still used to dim any <think> output
     think_close = tok.special.get("</think>")
     thinking = can_think and not args.no_think
@@ -93,6 +100,7 @@ def main():
     last_prompt = ""
     print(f"sampling: temperature={temperature} top_k={top_k} top_p={top_p}"
           + (f" | thinking {'on' if thinking else 'off'} (/think, /no_think)" if can_think else "")
+          + (" | thinking: always (built into this model)" if always_thinks else "")
           + " | /reset /system /prompt /quit")
 
     while True:
@@ -108,7 +116,9 @@ def main():
         if line in ("/quit", "/exit"):
             return
         if line in ("/think", "/no_think"):
-            if not can_think:
+            if always_thinks:
+                print("(this model always thinks; use an -Instruct model for direct answers)")
+            elif not can_think:
                 print("(this model has no thinking mode)")
             else:
                 thinking = line == "/think"
@@ -143,6 +153,8 @@ def main():
             continue
 
         reply_ids, text_of = [], StreamDecoder(tok.decode).push
+        # Did the TEMPLATE already open a <think> block? Then the reply starts inside it.
+        prefilled_think = last_prompt.rstrip().endswith("<think>")
         timing = {"start": time.perf_counter()}
 
         def on_token(t):
@@ -158,7 +170,7 @@ def main():
                 print(RESET, end="")
             return False
 
-        print("assistant> ", end="", flush=True)
+        print("assistant> " + (DIM if prefilled_think else ""), end="", flush=True)
         try:
             # Never past the context: GPT.generate would otherwise slide its window and silently
             # forget the start of the conversation (including the system prompt).
@@ -172,11 +184,14 @@ def main():
         # strips the <think> part of earlier replies). One trap: a reply cut off mid-reasoning
         # (max_tokens, Ctrl-C) has <think> but no </think>, and the template only strips CLOSED
         # blocks — the half-finished reasoning would then pose as the answer in the history and
-        # derail the next turns. So we close it, and the template drops it as usual.
+        # derail the next turns. So we close it, and the template drops it as usual. (When the
+        # template opened the block itself, the reply has no <think> of its own.)
         reply = tok.decode(reply_ids)
-        if think_open in reply_ids and think_close not in reply_ids:
+        in_think = think_open in reply_ids or prefilled_think
+        if in_think and think_close not in reply_ids:
             reply += "\n</think>\n\n"
-            print(f"{DIM}(cut off while thinking: raise --max_tokens, or /no_think){RESET}")
+            hint = ", or /no_think" if can_think else ""
+            print(f"{DIM}(cut off while thinking: raise --max_tokens{hint}){RESET}")
         messages.append({"role": "assistant", "content": reply})
 
         end = time.perf_counter()
